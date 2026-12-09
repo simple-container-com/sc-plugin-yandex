@@ -4,6 +4,7 @@
 package yandex
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/pkg/errors"
@@ -22,6 +23,84 @@ type ContainerRegistryOutput struct {
 	ServiceAccount *sdkYandex.IamServiceAccount
 	AccessKey      *sdkYandex.IamServiceAccountStaticAccessKey
 	RoleBinding    *sdkYandex.ResourcemanagerFolderIamMember
+
+	// AuthorizedKey is the push identity's `docker login` credential, and
+	// PullServiceAccount/PullAuthorizedKey the narrower one a cluster pulls with.
+	// The pull pair is nil when the registry's own role is already the puller.
+	AuthorizedKey      *sdkYandex.IamServiceAccountKey
+	PullServiceAccount *sdkYandex.IamServiceAccount
+	PullAuthorizedKey  *sdkYandex.IamServiceAccountKey
+}
+
+// The login contract this resource publishes for a consumer that references it by
+// name (core's k3s-cloudrun `registryResource`). Core reads these under the
+// descriptor name spelled with ToResName, so they are keyed on the DESCRIPTOR name,
+// not on `name:` — an operator override of the YC-side registry name must not move
+// the exports the consumer looks for. The spelling is pinned by a test and mirrors
+// ToRegistry*Export in simple-container-com/api pkg/clouds/pulumi/kubernetes/names.go.
+const (
+	exportRegistryURL          = "%s-registry-url"
+	exportRegistryUsername     = "%s-registry-username"
+	exportRegistryPassword     = "%s-registry-password"
+	exportRegistryPullUsername = "%s-registry-pull-username"
+	exportRegistryPullPassword = "%s-registry-pull-password"
+)
+
+// pullRole is the folder role the cluster-side identity gets: it can read images but
+// cannot overwrite them, so a compromised cluster cannot replace what it runs.
+const pullRole = "container-registry.images.puller"
+
+// authorizedKeyDocument assembles the JSON document `docker login -u json_key`
+// expects as the password. The Pulumi provider returns the pieces separately (key
+// id from the resource id, PEM private key and public key as attributes), and YC's
+// `iam key create --output` file has this exact shape.
+func authorizedKeyDocument(keyID, serviceAccountID, createdAt, algorithm, publicKey, privateKey string) (string, error) {
+	if algorithm == "" {
+		// The provider's default when keyAlgorithm is not set.
+		algorithm = "RSA_2048"
+	}
+	doc, err := json.Marshal(struct {
+		ID               string `json:"id"`
+		ServiceAccountID string `json:"service_account_id"`
+		CreatedAt        string `json:"created_at"`
+		KeyAlgorithm     string `json:"key_algorithm"`
+		PublicKey        string `json:"public_key"`
+		PrivateKey       string `json:"private_key"`
+	}{keyID, serviceAccountID, createdAt, algorithm, publicKey, privateKey})
+	if err != nil {
+		return "", errors.Wrap(err, "failed to marshal authorized key document")
+	}
+	return string(doc), nil
+}
+
+// authorizedKeyFor creates an authorized key for sa and returns it with the
+// assembled `docker login` password as a secret output.
+func authorizedKeyFor(ctx *sdk.Context, name string, sa *sdkYandex.IamServiceAccount, dependsOn sdk.Resource, description string, opts []sdk.ResourceOption) (*sdkYandex.IamServiceAccountKey, sdk.StringOutput, error) {
+	key, err := sdkYandex.NewIamServiceAccountKey(ctx, name, &sdkYandex.IamServiceAccountKeyArgs{
+		ServiceAccountId: sa.ID().ToStringOutput(),
+		Description:      sdk.String(description),
+	}, append(opts, sdk.DependsOn([]sdk.Resource{dependsOn}))...)
+	if err != nil {
+		return nil, sdk.StringOutput{}, errors.Wrapf(err, "failed to create authorized key %q", name)
+	}
+	doc := sdk.All(key.ID(), key.ServiceAccountId, key.CreatedAt, key.KeyAlgorithm, key.PublicKey, key.PrivateKey).ApplyT(
+		func(v []interface{}) (string, error) {
+			str := func(i int) string {
+				switch x := v[i].(type) {
+				case string:
+					return x
+				case *string:
+					if x != nil {
+						return *x
+					}
+				case sdk.ID:
+					return string(x)
+				}
+				return ""
+			}
+			return authorizedKeyDocument(str(0), str(1), str(2), str(3), str(4), str(5))
+		}).(sdk.StringOutput)
+	return key, sdk.ToSecret(doc).(sdk.StringOutput), nil
 }
 
 // ContainerRegistry provisions a standalone Yandex Container Registry
@@ -103,6 +182,59 @@ func ContainerRegistry(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 		return nil, errors.Wrapf(err, "failed to create static key for container-registry %q", registryName)
 	}
 
+	// Push identity: an authorized key, which is what `docker login cr.yandex`
+	// accepts. The static access key above signs S3-compatible requests only.
+	authKey, authDoc, err := authorizedKeyFor(ctx, fmt.Sprintf("%s-authkey", registryName), sa, roleBinding,
+		fmt.Sprintf("authorized key (docker login) for container-registry %s", registryName), opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pull identity for a cluster's imagePullSecret: its own service account bound to
+	// the puller role, so the credential that lives in the cluster cannot push. Skipped
+	// when the registry's own role is already the puller — then there is nothing
+	// narrower to hand out.
+	var pullSA *sdkYandex.IamServiceAccount
+	var pullKey *sdkYandex.IamServiceAccountKey
+	var pullDoc sdk.StringOutput
+	if cfg.EffectiveRole() != pullRole {
+		pullSA, err = sdkYandex.NewIamServiceAccount(ctx, fmt.Sprintf("%s-pull-sa", registryName), &sdkYandex.IamServiceAccountArgs{
+			Name:        sdk.String(fmt.Sprintf("%s-pull-sa", registryName)),
+			FolderId:    sdk.String(cfg.FolderID),
+			Description: sdk.String(fmt.Sprintf("pull-only service account for container-registry %s (stack %s)", registryName, stack.Name)),
+		}, append(opts, sdk.DependsOn([]sdk.Resource{registry}))...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to create pull service account for container-registry %q", registryName)
+		}
+		pullBinding, err := sdkYandex.NewResourcemanagerFolderIamMember(ctx, fmt.Sprintf("%s-pull-role", registryName), &sdkYandex.ResourcemanagerFolderIamMemberArgs{
+			FolderId: sdk.String(cfg.FolderID),
+			Role:     sdk.String(pullRole),
+			Member:   pullSA.ID().ToStringOutput().ApplyT(func(id string) string { return fmt.Sprintf("serviceAccount:%s", id) }).(sdk.StringOutput),
+		}, append(opts, sdk.DependsOn([]sdk.Resource{pullSA}))...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to bind role %q for container-registry %q", pullRole, registryName)
+		}
+		pullKey, pullDoc, err = authorizedKeyFor(ctx, fmt.Sprintf("%s-pull-authkey", registryName), pullSA, pullBinding,
+			fmt.Sprintf("authorized key (docker login, pull only) for container-registry %s", registryName), opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// The login contract for a consumer referencing this resource by name. Keyed on the
+	// descriptor name (see the const block above).
+	contractName := input.ToResName(input.Descriptor.Name)
+	ctx.Export(fmt.Sprintf(exportRegistryURL, contractName),
+		registry.ID().ToStringOutput().ApplyT(func(id string) string {
+			return fmt.Sprintf("%s/%s", ContainerRegistryHost, id)
+		}).(sdk.StringOutput))
+	ctx.Export(fmt.Sprintf(exportRegistryUsername, contractName), sdk.String(ContainerRegistryUsername))
+	ctx.Export(fmt.Sprintf(exportRegistryPassword, contractName), authDoc)
+	if pullSA != nil {
+		ctx.Export(fmt.Sprintf(exportRegistryPullUsername, contractName), sdk.String(ContainerRegistryUsername))
+		ctx.Export(fmt.Sprintf(exportRegistryPullPassword, contractName), pullDoc)
+	}
+
 	// Export the registry id (= the `cr.yandex/<id>/...` path segment)
 	// so a `uses:` consumer can reference it without a second lookup.
 	// Name scheme mirrors ObjectStorageBucket's outputs.
@@ -118,6 +250,10 @@ func ContainerRegistry(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 			ServiceAccount: sa,
 			AccessKey:      accessKey,
 			RoleBinding:    roleBinding,
+
+			AuthorizedKey:      authKey,
+			PullServiceAccount: pullSA,
+			PullAuthorizedKey:  pullKey,
 		},
 	}, nil
 }
