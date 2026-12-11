@@ -20,14 +20,21 @@ import (
 	yandex "github.com/simple-container-com/sc-plugin-yandex/api"
 )
 
-// InitStateStore points the SigV4 credential chain at Yandex Object Storage.
+// InitStateStore points the SigV4 credential chain at Yandex Object Storage and,
+// with `provision: true`, creates the state bucket first.
 //
-// This is the whole state-backend implementation, and it needs no Yandex Pulumi
-// provider. Pulumi's DIY backend hands any non-file:// URL straight to gocloud
-// (backend/diy.massageBlobPath), gocloud's s3blob opener reads `endpoint`,
-// `region` and `s3ForcePathStyle` off the query string, and
-// yandex.StateStorageConfig.StorageUrl emits exactly that. All that is left is
-// the static key pair, which the AWS SDK only reads from the environment.
+// The backend itself needs no Yandex Pulumi provider. Pulumi's DIY backend hands any
+// non-file:// URL straight to gocloud (backend/diy.massageBlobPath), gocloud's
+// s3blob opener reads `endpoint`, `region` and `s3ForcePathStyle` off the query
+// string, and yandex.StateStorageConfig.StorageUrl emits exactly that. All that is
+// left is the static key pair, which the AWS SDK only reads from the environment.
+//
+// Provisioning happens HERE, in the pre-engine hook, because SC core calls
+// InitStateStore before `diy.Login` (login.go): there is no workspace to run a
+// Pulumi program against yet, and a state bucket cannot be a resource in the state
+// it holds. SC core only consults `IsProvisionEnabled()` for a secrets provider, so
+// the flag would otherwise be silently ignored — the documented `provision: false`
+// was not a chicken-and-egg restriction, just a missing implementation.
 //
 // Unlike the AWS InitStateStore, this one REQUIRES explicit static credentials.
 // There is no ambient-credential case to preserve — a YC bucket is never reachable
@@ -44,17 +51,27 @@ import (
 // live-caught on astrofit provision 2026-11-15 (run 43735999751), where the
 // S3 GetObject on `.pulumi/meta.yaml` fell through to EC2 IMDS.
 func InitStateStore(ctx context.Context, stateStoreCfg api.StateStorageConfig, log logger.Logger) (map[string]string, error) {
-	var pcfg yandex.AccountConfig
-
 	log.Info(ctx, "Initializing yandex statestore...")
 
-	if err := api.ConvertAuth(stateStoreCfg, &pcfg); err != nil {
+	cfg, ok := stateStoreCfg.(*yandex.StateStorageConfig)
+	if !ok {
+		return nil, errors.Errorf("yandex state storage config must be *yandex.StateStorageConfig, got %T", stateStoreCfg)
+	}
+	// `${auth:yc}` resolves to an opaque blob on AccountConfig. Convert into the
+	// embedded struct itself, not a throwaway copy: the sibling bucketName/provision/
+	// endpoint fields stay intact, while the static key pair needed by both validation
+	// and bucket provisioning becomes available on cfg.
+	if err := api.ConvertAuth(cfg, &cfg.AccountConfig); err != nil {
 		return nil, errors.Wrapf(err, "failed to convert auth config to yandex.AccountConfig")
 	}
+	if err := cfg.Validate(); err != nil {
+		return nil, errors.Wrap(err, "invalid yandex state-storage config")
+	}
 
-	if pcfg.AccessKey == "" || pcfg.SecretAccessKey == "" {
-		return nil, errors.Errorf("yandex state storage requires a static access key pair " +
-			"(accessKey/secretAccessKey); the service-account key alone cannot sign Object Storage requests")
+	if cfg.Provision {
+		if err := ProvisionStateBucket(ctx, cfg, log); err != nil {
+			return nil, errors.Wrapf(err, "failed to provision state bucket %q", cfg.BucketName)
+		}
 	}
 
 	// NOTE: these are the AWS_* names on purpose — Object Storage speaks SigV4 and
@@ -62,10 +79,10 @@ func InitStateStore(ctx context.Context, stateStoreCfg api.StateStorageConfig, l
 	// stack would clobber one with the other, which is why dual-cloud stacks are
 	// separate `sc deploy` invocations.
 	return map[string]string{
-		"AWS_ACCESS_KEY_ID":     pcfg.AccessKey,
-		"AWS_SECRET_ACCESS_KEY": pcfg.SecretAccessKey,
-		"AWS_REGION":            pcfg.EffectiveRegion(),
-		"AWS_DEFAULT_REGION":    pcfg.EffectiveRegion(),
+		"AWS_ACCESS_KEY_ID":     cfg.AccessKey,
+		"AWS_SECRET_ACCESS_KEY": cfg.SecretAccessKey,
+		"AWS_REGION":            cfg.EffectiveRegion(),
+		"AWS_DEFAULT_REGION":    cfg.EffectiveRegion(),
 	}, nil
 }
 

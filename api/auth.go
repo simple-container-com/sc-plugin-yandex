@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
+	"strings"
 
+	"github.com/pkg/errors"
 	"github.com/samber/lo"
 	"github.com/simple-container-com/api/pkg/api"
 )
@@ -113,6 +116,13 @@ type SecretsConfig struct {
 // StateStorageConfig points Pulumi's DIY state backend at a YC Object Storage
 // bucket. No Yandex Pulumi provider is involved: Object Storage is S3-compatible
 // and StorageUrl below is consumed by gocloud's s3blob opener.
+//
+// With Provision: true the plugin's InitStateStore RPC creates the bucket itself
+// before Pulumi opens the backend. That is a direct S3 call, NOT a Pulumi resource:
+// the bucket cannot live in the state it exists to hold, so it is deliberately
+// outside every stack. SC core never reads this flag for a state backend — only for
+// a secrets provider (login.go) — which is why the work happens in the plugin's
+// pre-engine hook and not in a ProvisionFunc.
 type StateStorageConfig struct {
 	AccountConfig `json:",inline" yaml:",inline"`
 	BucketName    string `json:"bucketName" yaml:"bucketName"`
@@ -123,6 +133,31 @@ type StateStorageConfig struct {
 
 func (s *StateStorageConfig) IsProvisionEnabled() bool {
 	return s.Provision
+}
+
+// bucketNameRe is the S3/YC Object Storage bucket naming rule, checked locally so a
+// typo fails at InitStateStore with this message instead of an opaque 400 from the
+// endpoint after credentials have already been exchanged.
+var bucketNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
+// Validate checks what InitStateStore needs. The static key pair is required for
+// both modes: it is the only credential that can sign an Object Storage request,
+// and the service-account key (IAM-token exchange) cannot.
+func (s *StateStorageConfig) Validate() error {
+	if s.BucketName == "" {
+		return errors.New("bucketName is required")
+	}
+	if !bucketNameRe.MatchString(s.BucketName) || strings.Contains(s.BucketName, "..") {
+		return errors.Errorf("bucketName %q is not a valid Object Storage bucket name: 3-63 chars of lowercase letters, digits, '.' and '-', starting and ending with a letter or digit", s.BucketName)
+	}
+	if s.AccessKey == "" || s.SecretAccessKey == "" {
+		return errors.New("yandex state storage requires a static access key pair " +
+			"(accessKey/secretAccessKey); the service-account key alone cannot sign Object Storage requests")
+	}
+	if _, err := url.ParseRequestURI(s.EffectiveEndpoint()); err != nil {
+		return errors.Wrapf(err, "endpoint %q is not a valid URL", s.EffectiveEndpoint())
+	}
+	return nil
 }
 
 // EffectiveEndpoint resolves the configured endpoint, falling back to

@@ -13,7 +13,44 @@ A plugin binary lets SC drive Yandex Cloud resources without SC core having to v
 - **Provider** (`pulumi:providers:yandex`): the explicit `type: yandex` provider resource consumed by every other YC resource.
 - **Object Storage bucket** (`type: yc-bucket`): bucket + folder-level IAM role binding (`ResourcemanagerFolderIamMember`, additive — never `...FolderIamPolicy`).
 - **Serverless Container** (`type: yc-serverless-container`): single-image template with revision deploy.
-- **State storage** (`type: yc-object-storage`): Pulumi DIY backend over YC Object Storage via SigV4.
+- **State storage** (`type: yc-object-storage`): Pulumi DIY backend over YC Object Storage via SigV4. `provision: true` creates the bucket for you (see below).
+
+### State storage bucket
+
+```yaml
+provisioner:
+  type: pulumi
+  config:
+    state-storage:
+      type: yc-object-storage
+      config:
+        credentials: "${auth:yc}"       # static accessKey/secretAccessKey are required
+        bucketName: myproject-sc-state
+        provision: true                 # create the bucket if it does not exist
+    secrets-provider:
+      type: passphrase
+      config:
+        passPhrase: "${secret:state-passphrase}"
+```
+
+With `provision: true` the plugin's `InitStateStore` RPC (pre-engine, before Pulumi
+opens the backend) checks the bucket and creates it if absent, with **versioning
+enabled** so a clobbered state file is recoverable. The bucket is deliberately NOT a
+Pulumi resource: it cannot live in the state it exists to hold. It is created over
+the S3 API with the static key pair, so the service account needs **`storage.editor`**
+(or `storage.admin`) on the folder — granted out of band by whoever owns the folder.
+IAM grants take tens of seconds to propagate, so a refused first attempt is retried
+before failing.
+
+- **Idempotent**: an existing bucket is reused untouched. Nothing is re-created or
+  re-configured on later runs, and versioning is not reconciled (turning it off is an
+  operator decision, not a deploy side effect).
+- **HTTP 403 is never treated as "absent"** — bucket names are global, and a 403 means
+  the name is taken by another account or the credentials lack the role.
+- `provision: false` (the default) keeps the old behaviour: the bucket must already
+  exist, created by hand or by a `yc-bucket` resource in another stack.
+- The static access key pair is required in both modes; the service-account key alone
+  cannot sign Object Storage requests.
 
 Compute processors wire bucket env vars into downstream serverless-container runtime via the standard SC compute-processor path.
 
