@@ -448,8 +448,18 @@ func (p *ycPlugin) Provision(ctx context.Context, req *scpluginv1.ProvisionReque
 			p.progress.Error("container-registry", fmt.Sprintf("container-registry %q failed: %v", req.GetResourceName(), awaitErr))
 			return nil, awaitErr
 		}
-		p.progress.Info("container-registry", fmt.Sprintf("container-registry %q ready (urn=%s)", req.GetResourceName(), urn))
-		return &scpluginv1.ProvisionResponse{Urn: urn}, nil
+		// Publish the registry's exports on the response. The login contract a
+		// k3s-cloudrun `registryResource` reads (<name>-registry-url / -username /
+		// -password and the pull pair) is exported with ctx.Export, which core only
+		// sees when it comes back here: without it the parent stack root carries no
+		// registry output and a client stack fails with "output ... is empty in the
+		// parent stack". Passwords are flagged secret by HarvestExports.
+		outputs, err := runtime.HarvestExports(ctx, rctx.Pulumi)
+		if err != nil {
+			return nil, errors.Wrap(err, "harvest container-registry exports")
+		}
+		p.progress.Info("container-registry", fmt.Sprintf("container-registry %q ready (urn=%s, %d output(s))", req.GetResourceName(), urn, len(outputs)))
+		return &scpluginv1.ProvisionResponse{Urn: urn, Outputs: outputs}, nil
 	case ycApi.ResourceTypeWildcardCert:
 		return p.provisionWildcardCert(ctx, rctx.Pulumi, req, stack, stackParams)
 	case ycApi.ResourceTypeYdbServerless:
