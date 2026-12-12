@@ -411,8 +411,17 @@ func (p *ycPlugin) Provision(ctx context.Context, req *scpluginv1.ProvisionReque
 			p.progress.Error("bucket", fmt.Sprintf("bucket %q failed: %v", req.GetResourceName(), awaitErr))
 			return nil, awaitErr
 		}
-		p.progress.Info("bucket", fmt.Sprintf("bucket %q ready (urn=%s)", req.GetResourceName(), urn))
-		return &scpluginv1.ProvisionResponse{Urn: urn}, nil
+		// Publish the bucket's exports (name, endpoint, access key pair) on the
+		// response. Without them core harvests nothing, so a sibling resource's
+		// `${resource:<bucket>.<output>}` reference — e.g. a postgres backup block
+		// pointing at its bucket — finds "published nothing". The dispatches of the
+		// other resources here (ydb-serverless, wildcard cert) already do this.
+		outputs, err := runtime.HarvestExports(ctx, rctx.Pulumi)
+		if err != nil {
+			return nil, errors.Wrap(err, "harvest bucket exports")
+		}
+		p.progress.Info("bucket", fmt.Sprintf("bucket %q ready (urn=%s, %d output(s))", req.GetResourceName(), urn, len(outputs)))
+		return &scpluginv1.ProvisionResponse{Urn: urn, Outputs: outputs}, nil
 	case ycApi.TemplateTypeYandexServerlessContainer:
 		return p.provisionServerlessContainer(ctx, rctx.Pulumi, req)
 	case ycApi.ResourceTypeYandexContainerRegistry:
