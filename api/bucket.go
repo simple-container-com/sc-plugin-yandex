@@ -33,13 +33,33 @@ type ObjectStorageBucket struct {
 	// ForceDestroy allows `sc destroy` to delete a non-empty bucket. Objects are
 	// not recoverable, so it defaults off.
 	ForceDestroy bool `json:"forceDestroy,omitempty" yaml:"forceDestroy,omitempty"`
-	// Role is the folder-level IAM role granted to the bucket's service account.
-	// `storage.editor` is read+write on every bucket in the folder; narrow it to
-	// `storage.viewer` for a read-only consumer.
+	// Role is the IAM role granted to the bucket's service account.
+	// `storage.editor` is read+write; narrow it to `storage.viewer` for a
+	// read-only consumer.
 	Role string `json:"role,omitempty" yaml:"role,omitempty"`
+	// Scope is where Role is bound: `bucket` (default) grants it on this bucket
+	// alone, so a leaked key reaches nothing else; `folder` grants it on every
+	// bucket in the folder, which is what releases before this field did.
+	Scope string `json:"scope,omitempty" yaml:"scope,omitempty"`
 }
 
-// DefaultBucketRole is the folder-level role a bucket's own service account gets
+const (
+	// BucketScopeBucket binds the role on the bucket only.
+	BucketScopeBucket = "bucket"
+	// BucketScopeFolder binds the role on the whole folder.
+	BucketScopeFolder = "folder"
+)
+
+// EffectiveScope resolves Scope, falling back to BucketScopeBucket. Anything
+// that is not literally `folder` is treated as bucket scope — the narrow one.
+func (b *ObjectStorageBucket) EffectiveScope() string {
+	if b.Scope == BucketScopeFolder {
+		return BucketScopeFolder
+	}
+	return BucketScopeBucket
+}
+
+// DefaultBucketRole is the role a bucket's own service account gets
 // when the config does not name one.
 const DefaultBucketRole = "storage.editor"
 

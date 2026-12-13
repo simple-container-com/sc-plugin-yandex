@@ -1092,7 +1092,7 @@ func awaitComposite(ctx context.Context, ref any) (string, error) {
 	}
 	switch r := ref.(type) {
 	case *ycInternal.ObjectStorageBucketOutput:
-		return awaitIDs(ctx, r.Bucket.ID(), r.ServiceAccount.ID(), r.AccessKey.ID(), r.RoleBinding.ID())
+		return awaitIDs(ctx, r.Bucket.ID(), r.ServiceAccount.ID(), r.AccessKey.ID(), r.RoleBindingID)
 	case *ycInternal.ContainerRegistryOutput:
 		return awaitIDs(ctx, r.Registry.ID(), r.ServiceAccount.ID(), r.AccessKey.ID(), r.RoleBinding.ID())
 	case *ycInternal.YdbServerlessOutput:

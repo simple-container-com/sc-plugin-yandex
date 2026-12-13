@@ -11,7 +11,7 @@ A plugin binary lets SC drive Yandex Cloud resources without SC core having to v
 **V2 — full in-tree surface**:
 - **DNS registrar** (`type: yc-dns`): zone lookup, bulk + per-record DNS, override-host rule (API Gateway), domain-for-endpoint shortcut.
 - **Provider** (`pulumi:providers:yandex`): the explicit `type: yandex` provider resource consumed by every other YC resource.
-- **Object Storage bucket** (`type: yc-bucket`): bucket + folder-level IAM role binding (`ResourcemanagerFolderIamMember`, additive — never `...FolderIamPolicy`).
+- **Object Storage bucket** (`type: yc-bucket`): bucket + IAM role binding scoped to that bucket (`StorageBucketIamBinding`). `scope: folder` falls back to a folder-level `ResourcemanagerFolderIamMember` (additive — never `...FolderIamPolicy`).
 - **Serverless Container** (`type: yc-serverless-container`): single-image template with revision deploy.
 - **State storage** (`type: yc-object-storage`): Pulumi DIY backend over YC Object Storage via SigV4. `provision: true` creates the bucket for you (see below).
 

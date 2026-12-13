@@ -22,7 +22,10 @@ type ObjectStorageBucketOutput struct {
 	Bucket         *sdkYandex.StorageBucket
 	ServiceAccount *sdkYandex.IamServiceAccount
 	AccessKey      *sdkYandex.IamServiceAccountStaticAccessKey
-	RoleBinding    *sdkYandex.ResourcemanagerFolderIamMember
+	// RoleBindingID is the ID of the IAM binding that lets ServiceAccount reach the
+	// bucket: a StorageBucketIamBinding (scope bucket, the default) or a
+	// ResourcemanagerFolderIamMember (scope folder).
+	RoleBindingID sdk.IDOutput
 }
 
 // ObjectStorageBucket provisions a Yandex Object Storage bucket together with a
@@ -32,10 +35,12 @@ type ObjectStorageBucketOutput struct {
 // The shape is the GCP one, not the AWS one: YC has no IAM *user*, so the
 // identity is a service account and the credential is a static access key issued
 // against it (IamServiceAccountStaticAccessKey), exactly like GCP's HMAC keys.
-// Authorization is a folder-level role binding rather than a bucket policy —
-// ResourcemanagerFolderIamMember is additive (unlike ...FolderIamPolicy, which is
-// authoritative and would wipe every other binding in the folder; never use that
-// one here).
+// Authorization is an IAM role binding rather than a bucket policy, scoped to the
+// bucket itself by default (StorageBucketIamBinding, authoritative only for this
+// one role on this one bucket), or to the whole folder when `scope: folder` asks
+// for it (ResourcemanagerFolderIamMember, additive — unlike
+// ...FolderIamPolicy, which is authoritative and would wipe every other binding
+// in the folder; never use that one here).
 func ObjectStorageBucket(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params pApi.ProvisionParams) (*api.ResourceOutput, error) {
 	bucketCfg, ok := input.Descriptor.Config.Config.(*yandex.ObjectStorageBucket)
 	if !ok {
@@ -71,25 +76,7 @@ func ObjectStorageBucket(ctx *sdk.Context, stack api.Stack, input api.ResourceIn
 		return nil, errors.Wrapf(err, "failed to create service account for bucket %q", bucketName)
 	}
 
-	// The role binding must exist before the bucket: creating a bucket is itself a
-	// storage.editor operation when the provider authenticates as this account, and
-	// YC's IAM is eventually consistent enough that ordering matters.
-	roleBinding, err := sdkYandex.NewResourcemanagerFolderIamMember(ctx, fmt.Sprintf("%s-role", bucketName), &sdkYandex.ResourcemanagerFolderIamMemberArgs{
-		FolderId: sdk.String(bucketCfg.FolderID),
-		Role:     sdk.String(bucketCfg.EffectiveRole()),
-		Member:   sa.ID().ToStringOutput().ApplyT(func(id string) string { return fmt.Sprintf("serviceAccount:%s", id) }).(sdk.StringOutput),
-	}, append(opts, sdk.DependsOn([]sdk.Resource{sa}))...)
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to bind role %q for bucket %q", bucketCfg.EffectiveRole(), bucketName)
-	}
-
-	accessKey, err := sdkYandex.NewIamServiceAccountStaticAccessKey(ctx, fmt.Sprintf("%s-key", bucketName), &sdkYandex.IamServiceAccountStaticAccessKeyArgs{
-		ServiceAccountId: sa.ID().ToStringOutput(),
-		Description:      sdk.String(fmt.Sprintf("static key for bucket %s", bucketName)),
-	}, append(opts, sdk.DependsOn([]sdk.Resource{roleBinding}))...)
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to create static access key for bucket %q", bucketName)
-	}
+	member := sa.ID().ToStringOutput().ApplyT(func(id string) string { return fmt.Sprintf("serviceAccount:%s", id) }).(sdk.StringOutput)
 
 	bucketArgs := &sdkYandex.StorageBucketArgs{
 		Bucket:       sdk.String(bucketName),
@@ -99,9 +86,60 @@ func ObjectStorageBucket(ctx *sdk.Context, stack api.Stack, input api.ResourceIn
 	if bucketCfg.MaxSize > 0 {
 		bucketArgs.MaxSize = sdk.Int(bucketCfg.MaxSize)
 	}
-	bucket, err := sdkYandex.NewStorageBucket(ctx, bucketName, bucketArgs, append(opts, sdk.DependsOn([]sdk.Resource{roleBinding}))...)
+
+	var (
+		bucket        *sdkYandex.StorageBucket
+		roleBindingID sdk.IDOutput
+		accessKeyDeps []sdk.Resource
+	)
+	if bucketCfg.EffectiveScope() == yandex.BucketScopeFolder {
+		// The folder binding must exist before the bucket: creating a bucket is
+		// itself a storage.editor operation when the provider authenticates as this
+		// account, and YC's IAM is eventually consistent enough that ordering matters.
+		roleBinding, err := sdkYandex.NewResourcemanagerFolderIamMember(ctx, fmt.Sprintf("%s-role", bucketName), &sdkYandex.ResourcemanagerFolderIamMemberArgs{
+			FolderId: sdk.String(bucketCfg.FolderID),
+			Role:     sdk.String(bucketCfg.EffectiveRole()),
+			Member:   member,
+		}, append(opts, sdk.DependsOn([]sdk.Resource{sa}))...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to bind role %q for bucket %q", bucketCfg.EffectiveRole(), bucketName)
+		}
+		bucket, err = sdkYandex.NewStorageBucket(ctx, bucketName, bucketArgs, append(opts, sdk.DependsOn([]sdk.Resource{roleBinding}))...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to create bucket %q", bucketName)
+		}
+		roleBindingID = roleBinding.ID()
+		accessKeyDeps = []sdk.Resource{roleBinding}
+	} else {
+		// A bucket-level binding needs the bucket to exist, so the order flips: the
+		// provider (not the service account) creates the bucket, then the account is
+		// granted the role on that one bucket and nothing else. The same resource
+		// name as the folder member ("-role") is deliberately not reused — it is a
+		// different type, so Pulumi creates the bucket binding first and only then
+		// deletes the old folder member, with no window where the key has no access.
+		var err error
+		bucket, err = sdkYandex.NewStorageBucket(ctx, bucketName, bucketArgs, opts...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to create bucket %q", bucketName)
+		}
+		roleBinding, err := sdkYandex.NewStorageBucketIamBinding(ctx, fmt.Sprintf("%s-bucket-role", bucketName), &sdkYandex.StorageBucketIamBindingArgs{
+			Bucket:  bucket.Bucket,
+			Role:    sdk.String(bucketCfg.EffectiveRole()),
+			Members: sdk.StringArray{member},
+		}, append(opts, sdk.DependsOn([]sdk.Resource{bucket, sa}))...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to bind role %q on bucket %q", bucketCfg.EffectiveRole(), bucketName)
+		}
+		roleBindingID = roleBinding.ID()
+		accessKeyDeps = []sdk.Resource{roleBinding}
+	}
+
+	accessKey, err := sdkYandex.NewIamServiceAccountStaticAccessKey(ctx, fmt.Sprintf("%s-key", bucketName), &sdkYandex.IamServiceAccountStaticAccessKeyArgs{
+		ServiceAccountId: sa.ID().ToStringOutput(),
+		Description:      sdk.String(fmt.Sprintf("static key for bucket %s", bucketName)),
+	}, append(opts, sdk.DependsOn(accessKeyDeps))...)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to create bucket %q", bucketName)
+		return nil, errors.Wrapf(err, "failed to create static access key for bucket %q", bucketName)
 	}
 
 	ctx.Export(toBucketNameExport(bucketName), bucket.Bucket)
@@ -119,7 +157,7 @@ func ObjectStorageBucket(ctx *sdk.Context, stack api.Stack, input api.ResourceIn
 			Bucket:         bucket,
 			ServiceAccount: sa,
 			AccessKey:      accessKey,
-			RoleBinding:    roleBinding,
+			RoleBindingID:  roleBindingID,
 		},
 	}, nil
 }

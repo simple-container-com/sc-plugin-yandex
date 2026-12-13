@@ -175,34 +175,78 @@ func TestProvider_RejectsMissingFolder(t *testing.T) {
 	Expect(mocks.countOf("pulumi:providers:yandex")).To(Equal(0))
 }
 
-// The bucket is useless without an identity that can reach it: a service
-// account, an additive folder role binding, and a static key pair. Asserting all
-// four resources pins the shape against a refactor that quietly drops one.
-func TestObjectStorageBucket_ProvisionsIdentityAlongsideBucket(t *testing.T) {
-	RegisterTestingT(t)
+const (
+	bucketBindingType = "yandex:index/storageBucketIamBinding:StorageBucketIamBinding"
+	folderMemberType  = "yandex:index/resourcemanagerFolderIamMember:ResourcemanagerFolderIamMember"
+)
 
+func provisionBucket(cfg *yandex.ObjectStorageBucket) (*bucketMocks, error) {
 	mocks := newBucketMocks()
 	err := pulumi.RunErr(func(ctx *pulumi.Context) error {
 		params, err := bucketProvisionParams(ctx)
 		if err != nil {
 			return err
 		}
-		_, err = ObjectStorageBucket(ctx, api.Stack{Name: "test-stack"}, bucketResourceInput(baseBucketConfig()), params)
+		_, err = ObjectStorageBucket(ctx, api.Stack{Name: "test-stack"}, bucketResourceInput(cfg), params)
 		return err
 	}, pulumi.WithMocks("project", "stack", mocks))
+	return mocks, err
+}
+
+// The bucket is useless without an identity that can reach it: a service
+// account, a role binding, and a static key pair. Asserting all of them pins the
+// shape against a refactor that quietly drops one. By default the binding is on
+// the bucket, never the folder: a leaked key must not reach sibling buckets.
+func TestObjectStorageBucket_ProvisionsIdentityAlongsideBucket(t *testing.T) {
+	RegisterTestingT(t)
+
+	mocks, err := provisionBucket(baseBucketConfig())
 
 	Expect(err).To(BeNil())
 	Expect(mocks.countOf("yandex:index/storageBucket:StorageBucket")).To(Equal(1))
 	Expect(mocks.countOf("yandex:index/iamServiceAccount:IamServiceAccount")).To(Equal(1))
 	Expect(mocks.countOf("yandex:index/iamServiceAccountStaticAccessKey:IamServiceAccountStaticAccessKey")).To(Equal(1))
 
-	// Additive, never authoritative: ...FolderIamPolicy would replace every other
-	// binding in the folder.
-	Expect(mocks.countOf("yandex:index/resourcemanagerFolderIamMember:ResourcemanagerFolderIamMember")).To(Equal(1))
+	Expect(mocks.countOf(bucketBindingType)).To(Equal(1))
+	Expect(mocks.countOf(folderMemberType)).To(Equal(0))
 	Expect(mocks.countOf("yandex:index/resourcemanagerFolderIamPolicy:ResourcemanagerFolderIamPolicy")).To(Equal(0))
 
-	role := mocks.inputsOf("yandex:index/resourcemanagerFolderIamMember:ResourcemanagerFolderIamMember")
+	binding := mocks.inputsOf(bucketBindingType)
+	Expect(binding["role"].StringValue()).To(Equal(yandex.DefaultBucketRole))
+	Expect(binding["bucket"].StringValue()).To(ContainSubstring("blobs"))
+	Expect(binding["members"].ArrayValue()).To(HaveLen(1))
+	Expect(binding["members"].ArrayValue()[0].StringValue()).To(HavePrefix("serviceAccount:"))
+}
+
+// `scope: folder` keeps the pre-scope behaviour for anyone who relies on one key
+// reaching every bucket in the folder. Additive, never authoritative:
+// ...FolderIamPolicy would replace every other binding in the folder.
+func TestObjectStorageBucket_FolderScopeBindsAtFolder(t *testing.T) {
+	RegisterTestingT(t)
+
+	cfg := baseBucketConfig()
+	cfg.Scope = yandex.BucketScopeFolder
+	mocks, err := provisionBucket(cfg)
+
+	Expect(err).To(BeNil())
+	Expect(mocks.countOf(folderMemberType)).To(Equal(1))
+	Expect(mocks.countOf(bucketBindingType)).To(Equal(0))
+	Expect(mocks.countOf("yandex:index/resourcemanagerFolderIamPolicy:ResourcemanagerFolderIamPolicy")).To(Equal(0))
+
+	role := mocks.inputsOf(folderMemberType)
 	Expect(role["role"].StringValue()).To(Equal(yandex.DefaultBucketRole))
+}
+
+func TestObjectStorageBucket_UnknownScopeFallsBackToBucket(t *testing.T) {
+	RegisterTestingT(t)
+
+	cfg := baseBucketConfig()
+	cfg.Scope = "everything"
+	mocks, err := provisionBucket(cfg)
+
+	Expect(err).To(BeNil())
+	Expect(mocks.countOf(bucketBindingType)).To(Equal(1))
+	Expect(mocks.countOf(folderMemberType)).To(Equal(0))
 }
 
 func TestObjectStorageBucket_HonoursExplicitNameAndRole(t *testing.T) {
@@ -213,22 +257,14 @@ func TestObjectStorageBucket_HonoursExplicitNameAndRole(t *testing.T) {
 	cfg.Role = "storage.viewer"
 	cfg.MaxSize = 1024
 
-	mocks := newBucketMocks()
-	err := pulumi.RunErr(func(ctx *pulumi.Context) error {
-		params, err := bucketProvisionParams(ctx)
-		if err != nil {
-			return err
-		}
-		_, err = ObjectStorageBucket(ctx, api.Stack{Name: "test-stack"}, bucketResourceInput(cfg), params)
-		return err
-	}, pulumi.WithMocks("project", "stack", mocks))
+	mocks, err := provisionBucket(cfg)
 
 	Expect(err).To(BeNil())
 	bucket := mocks.inputsOf("yandex:index/storageBucket:StorageBucket")
 	Expect(bucket["bucket"].StringValue()).To(ContainSubstring("custom-bucket"))
 	Expect(bucket["maxSize"].NumberValue()).To(Equal(float64(1024)))
 
-	role := mocks.inputsOf("yandex:index/resourcemanagerFolderIamMember:ResourcemanagerFolderIamMember")
+	role := mocks.inputsOf(bucketBindingType)
 	Expect(role["role"].StringValue()).To(Equal("storage.viewer"))
 }
 
