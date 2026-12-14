@@ -254,3 +254,36 @@ func TestConvertStackConfig_EveryTemplateDecodesSpecificType(t *testing.T) {
 		})
 	}
 }
+
+// The registrar block reaches the plugin as core's JSON round-trip of the raw
+// server.yaml map, so every key the registrar reads has to be lifted here. Before
+// zoneId, zoneResourceName, recordTtl and provision were forwarded, setting them
+// in server.yaml was silently ignored.
+func TestInputsToRegistrarConfig_ForwardsEveryKey(t *testing.T) {
+	RegisterTestingT(t)
+
+	cfg := inputsToRegistrarConfig(toInputs(t, map[string]any{
+		"credentials":      "{}",
+		"folderId":         "b1gfolder",
+		"zoneName":         "bunkerhatch.ru",
+		"zoneId":           "dns8cs728kosp7ms1s3u",
+		"zoneResourceName": "bunkerhatch",
+		"recordTtl":        600,
+		"provision":        true,
+		"certificateId":    "fpq-bunkerhatch",
+	}))
+	Expect(cfg.Credentials.Credentials).To(Equal("{}"))
+	Expect(cfg.FolderID).To(Equal("b1gfolder"))
+	Expect(cfg.ZoneName).To(Equal("bunkerhatch.ru"))
+	Expect(cfg.ZoneID).To(Equal("dns8cs728kosp7ms1s3u"))
+	Expect(cfg.ZoneResourceName).To(Equal("bunkerhatch"))
+	Expect(cfg.RecordTtl).To(Equal(600))
+	Expect(cfg.Provision).To(BeTrue())
+	Expect(cfg.CertificateID).To(Equal("fpq-bunkerhatch"))
+
+	// Absent keys keep their zero values, so the lookup-only default is unchanged.
+	bare := inputsToRegistrarConfig(toInputs(t, map[string]any{"zoneName": "simple-forge.ru"}))
+	Expect(bare.Provision).To(BeFalse())
+	Expect(bare.RecordTtl).To(BeZero())
+	Expect(bare.EffectiveRecordTtl()).To(Equal(ycApi.DefaultRecordTtl))
+}

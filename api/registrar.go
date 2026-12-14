@@ -25,10 +25,11 @@ const DefaultRecordTtl = 300
 
 // RegistrarConfig is a Yandex Cloud DNS zone SC writes records into.
 //
-// The zone is always looked up, never created. A public zone is authoritative for a
-// real domain: creating one from a deploy would either collide with the delegation
+// By default the zone is looked up, never created. A public zone is authoritative for
+// a real domain: creating one from a deploy would either collide with the delegation
 // that already exists or silently produce a second zone nobody's nameservers point
-// at.
+// at. Provision opts into creating it, for the case where the domain's nameservers
+// were pointed at ns1/ns2.yandexcloud.net before any zone existed.
 type RegistrarConfig struct {
 	AccountConfig `json:",inline" yaml:",inline"`
 
@@ -49,6 +50,14 @@ type RegistrarConfig struct {
 	// derived from ZoneName by replacing dots with hyphens, which is the convention
 	// the console's own "create zone" form suggests but does not enforce.
 	ZoneResourceName string `json:"zoneResourceName,omitempty" yaml:"zoneResourceName,omitempty"`
+
+	// Provision creates the public zone in FolderID when no zone with the effective
+	// resource name exists there yet. It is idempotent: an existing zone serving
+	// ZoneName is reused as-is, and a zone serving ZoneName under a different
+	// resource name is refused rather than duplicated. The created zone carries
+	// deletion protection, so removing the registrar block never takes the domain
+	// down with it. Needs `dns.editor` on the folder and a service account key.
+	Provision bool `json:"provision,omitempty" yaml:"provision,omitempty"`
 
 	// RecordTtl is the TTL in seconds for every recordset written here.
 	RecordTtl int `json:"recordTtl,omitempty" yaml:"recordTtl,omitempty"`
@@ -105,6 +114,20 @@ func (r *RegistrarConfig) Validate() error {
 	if r.FolderID == "" && r.ZoneID == "" {
 		return errors.Errorf("yandex DNS registrar for zone %q requires folderId (or an explicit zoneId): "+
 			"a zone is looked up within a folder", r.ZoneName)
+	}
+	if r.Provision {
+		if r.ZoneID != "" {
+			return errors.Errorf("yandex DNS registrar for zone %q sets both provision and zoneId: a zone to be "+
+				"created has no id yet; drop zoneId (an existing zone is found and reused by name)", r.ZoneName)
+		}
+		if r.FolderID == "" {
+			return errors.Errorf("yandex DNS registrar for zone %q sets provision but no folderId: "+
+				"the zone has to be created in a folder", r.ZoneName)
+		}
+		if r.ServiceAccountKey == "" {
+			return errors.Errorf("yandex DNS registrar for zone %q sets provision but its credentials carry no "+
+				"serviceAccountKey: creating a zone calls the DNS API as that service account", r.ZoneName)
+		}
 	}
 	return nil
 }

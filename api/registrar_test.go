@@ -78,6 +78,34 @@ func TestRegistrarConfigValidate(t *testing.T) {
 	Expect(byZoneID.Validate()).ToNot(HaveOccurred())
 }
 
+func TestRegistrarConfigValidateProvision(t *testing.T) {
+	RegisterTestingT(t)
+
+	provisioned := func() *RegistrarConfig {
+		cfg := &RegistrarConfig{ZoneName: "bunkerhatch.ru", Provision: true}
+		cfg.FolderID = "b1gfolder"
+		cfg.ServiceAccountKey = `{"id":"k"}`
+		return cfg
+	}
+	Expect(provisioned().Validate()).To(Succeed())
+
+	// A zone that is about to be created has no id to pin.
+	withID := provisioned()
+	withID.ZoneID = "dns8cs728kosp7ms1s3u"
+	Expect(withID.Validate()).To(MatchError(ContainSubstring("both provision and zoneId")))
+
+	noFolder := provisioned()
+	noFolder.FolderID = ""
+	noFolder.ZoneID = ""
+	Expect(noFolder.Validate()).To(MatchError(ContainSubstring("requires folderId")))
+
+	// The zone is created over the REST API as the service account; static
+	// access keys cannot do that.
+	noKey := provisioned()
+	noKey.ServiceAccountKey = ""
+	Expect(noKey.Validate()).To(MatchError(ContainSubstring("no serviceAccountKey")))
+}
+
 // TestReadRegistrarConfig walks the path a server.yaml actually takes, so a wrong yaml
 // tag is caught here rather than as an empty zone at deploy time.
 func TestReadRegistrarConfig(t *testing.T) {
@@ -88,6 +116,7 @@ func TestReadRegistrarConfig(t *testing.T) {
 		"zoneName":      "simple-forge.ru",
 		"certificateId": "fpqu9ukb7q53rmraipgs",
 		"recordTtl":     600,
+		"provision":     true,
 		"dnsRecords": []any{
 			map[string]any{"name": "txt.simple-forge.ru", "type": "TXT", "value": "hello"},
 		},
@@ -100,6 +129,7 @@ func TestReadRegistrarConfig(t *testing.T) {
 	Expect(cfg.ZoneName).To(Equal("simple-forge.ru"))
 	Expect(cfg.CertificateID).To(Equal("fpqu9ukb7q53rmraipgs"))
 	Expect(cfg.EffectiveRecordTtl()).To(Equal(600))
+	Expect(cfg.Provision).To(BeTrue())
 	Expect(cfg.DnsRecords()).To(HaveLen(1))
 	Expect(cfg.DnsRecords()[0].Type).To(Equal("TXT"))
 }
