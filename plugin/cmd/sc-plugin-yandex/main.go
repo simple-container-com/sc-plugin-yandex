@@ -226,7 +226,11 @@ func (p *ycPlugin) provisionRegistrar(pctx *sdk.Context, req *scpluginv1.Provisi
 	}), r)
 	p.mu.Unlock()
 	p.progress.Info("provision-registrar", fmt.Sprintf("ready; main domain is %q", r.MainDomain()))
-	return &scpluginv1.ProvisionRegistrarResponse{MainDomain: r.MainDomain()}, nil
+	// YC DNS keeps every value of a name+type in ONE recordset, and NewDnsRecord names
+	// the Pulumi resource after name+type. Core must therefore send a fleet's addresses
+	// as one newline-joined record (recordValues splits it), not one record per node,
+	// which would register the same URN twice.
+	return &scpluginv1.ProvisionRegistrarResponse{MainDomain: r.MainDomain(), MultiValueRecordsets: true}, nil
 }
 
 func (p *ycPlugin) NewDnsRecord(ctx context.Context, req *scpluginv1.NewDnsRecordRequest) (resp *scpluginv1.NewDnsRecordResponse, err error) {
