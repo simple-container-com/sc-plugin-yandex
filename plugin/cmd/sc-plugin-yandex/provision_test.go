@@ -257,6 +257,20 @@ func TestRegistrarForDomain_PicksTheServingZone(t *testing.T) {
 	Expect(p.registrars).To(HaveLen(2))
 }
 
+// A yc-dns registrar tells core to send a fleet's addresses as one recordset: YC
+// keeps all values of a name+type together, so one record per node would collide.
+func TestProvisionRegistrar_AnswersMultiValueRecordsets(t *testing.T) {
+	RegisterTestingT(t)
+	var resp *scpluginv1.ProvisionRegistrarResponse
+	Expect(sdk.RunErr(func(pctx *sdk.Context) error {
+		var err error
+		resp, err = newTestPlugin().provisionRegistrar(pctx, registrarRequest("simple-forge.ru", "fpq-simple-forge-ru"))
+		return err
+	}, sdk.WithMocks("two-peaks", "staging-ru", &engineMocks{}))).To(Succeed())
+	Expect(resp.GetMainDomain()).To(Equal("simple-forge.ru"))
+	Expect(resp.GetMultiValueRecordsets()).To(BeTrue())
+}
+
 // With no registrar for the domain's zone the deploy must fail with an error
 // that names the problem, before anything is registered — not panic the plugin.
 func TestProvisionServerlessContainer_NoRegistrarForDomain(t *testing.T) {

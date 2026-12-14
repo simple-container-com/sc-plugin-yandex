@@ -360,6 +360,9 @@ func TestRecordValues(t *testing.T) {
 	Expect(recordValues("CNAME", "target.example.com.", &ten)).To(Equal([]string{"target.example.com."}))
 	Expect(recordValues("MX", "mx1.improvmx.com.", nil)).To(Equal([]string{"mx1.improvmx.com."}))
 	Expect(recordValues("MX", " \n ", &ten)).To(BeEmpty())
+	// A fleet's node addresses arrive from core as one newline-joined A record.
+	Expect(recordValues("A", "153.51.160.75\n217.198.171.206\n89.169.148.97", nil)).
+		To(Equal([]string{"153.51.160.75", "217.198.171.206", "89.169.148.97"}))
 }
 
 func TestRecordsetResourceNames(t *testing.T) {
