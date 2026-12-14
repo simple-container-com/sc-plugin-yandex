@@ -1035,8 +1035,8 @@ func (p *ycPlugin) LogStream(_ *scpluginv1.LogStreamRequest, stream scpluginv1.S
 }
 
 // inputsToRegistrarConfig lifts the SC-plugin-bus input map into the typed
-// yandex RegistrarConfig. V1 reads the four fields the lifted driver needs
-// via Registrar(ctx, ...) — zoneName, folderId, serviceAccountKey, certificateId.
+// yandex RegistrarConfig: credentials, folderId, the zone selectors (zoneName,
+// zoneId, zoneResourceName), recordTtl, provision and certificateId.
 // Anything richer (per-record overrides, additional zones) rides server.yaml
 // dnsRecords: and is captured on the SC-core side via api.RegistrarConfig's
 // DnsRecords() interface — see pkg/clouds/pulumi/plugin_sidecars.go.
@@ -1046,8 +1046,12 @@ func inputsToRegistrarConfig(m map[string]*scpluginv1.InputValue) *ycApi.Registr
 			Credentials: api.Credentials{Credentials: strVal(m["credentials"])},
 			FolderID:    strVal(m["folderId"]),
 		},
-		ZoneName:      strVal(m["zoneName"]),
-		CertificateID: strVal(m["certificateId"]),
+		ZoneName:         strVal(m["zoneName"]),
+		ZoneID:           strVal(m["zoneId"]),
+		ZoneResourceName: strVal(m["zoneResourceName"]),
+		RecordTtl:        intVal(m["recordTtl"]),
+		Provision:        m["provision"].GetBoolValue(),
+		CertificateID:    strVal(m["certificateId"]),
 	}
 }
 
@@ -1056,6 +1060,18 @@ func strVal(v *scpluginv1.InputValue) string {
 		return ""
 	}
 	return v.GetStringValue()
+}
+
+// intVal reads a whole number whichever way it was sent: core serialises config
+// through JSON, so a YAML integer usually arrives as a double.
+func intVal(v *scpluginv1.InputValue) int {
+	if v == nil {
+		return 0
+	}
+	if d := v.GetDoubleValue(); d != 0 {
+		return int(d)
+	}
+	return int(v.GetIntValue())
 }
 
 // awaitComposite resolves the IDs of every known composite output field.

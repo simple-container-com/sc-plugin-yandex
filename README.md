@@ -9,7 +9,7 @@ A plugin binary lets SC drive Yandex Cloud resources without SC core having to v
 ## What this plugin does
 
 **V2 — full in-tree surface**:
-- **DNS registrar** (`type: yc-dns`): zone lookup, bulk + per-record DNS, override-host rule (API Gateway), domain-for-endpoint shortcut.
+- **DNS registrar** (`type: yc-dns`): zone lookup (or creation with `provision: true`), bulk + per-record DNS, override-host rule (API Gateway), domain-for-endpoint shortcut.
 - **Provider** (`pulumi:providers:yandex`): the explicit `type: yandex` provider resource consumed by every other YC resource.
 - **Object Storage bucket** (`type: yc-bucket`): bucket + IAM role binding scoped to that bucket (`StorageBucketIamBinding`). `scope: folder` falls back to a folder-level `ResourcemanagerFolderIamMember` (additive — never `...FolderIamPolicy`). The bucket-scoped binding needs the provisioning identity to hold `storage.admin` (setting a bucket's access bindings is refused with `Unable to Attach Resource Policies` for `storage.editor` alone); `scope: folder` only needs `resource-manager.admin`.
 - **Serverless Container** (`type: yc-serverless-container`): single-image template with revision deploy.
@@ -109,6 +109,37 @@ The service-account key is a Yandex Cloud SA JSON key (not an OAuth token). The 
 - `dns.editor` on the folder owning the DNS zone (for record / zone operations).
 - `serverless.apigateways.editor` on the folder (for ProvisionDomainForEndpoint).
 - `cert-manager.certificates.downloader` if `certificateId` is set.
+
+### Creating the DNS zone (`provision: true`)
+
+By default the registrar only looks the zone up: it must already exist in `folderId`.
+When a domain's nameservers were pointed at `ns1.yandexcloud.net` / `ns2.yandexcloud.net`
+before any zone existed, set `provision: true` and the registrar creates it:
+
+```yaml
+resources:
+  registrar:
+    type: yc-dns
+    config:
+      credentials: "${auth:yc}"   # must carry serviceAccountKey and folderId
+      zoneName: your-zone.example.com
+      provision: true
+```
+
+- **Idempotent**: a public zone with the effective resource name (`zoneResourceName`,
+  default `zoneName` with dots replaced by hyphens) that serves `zoneName` is reused
+  untouched. Nothing is updated on later runs.
+- **Never a second zone for one domain**: if the folder already has a public zone serving
+  `zoneName` under another resource name, the run fails and names it — set
+  `zoneResourceName` (or `zoneId`) to it and drop `provision`. A private zone with the same
+  domain does not count; it is not authoritative on the internet.
+- The zone is created with **deletion protection** and is NOT a Pulumi resource, so
+  removing the registrar or destroying the stack never deletes it.
+- It runs on preview too, because the preview has to resolve the zone id every
+  recordset is planned against.
+- Needs `dns.editor` on the folder and a service-account key (`serviceAccountKey`);
+  `zoneId` cannot be combined with `provision`. A refused first attempt (IAM still
+  propagating) is retried for about 30 seconds before failing.
 
 **Yandex Cloud caveats worth re-reading before deploying anything** — SC's `forge/CLAUDE.md` has a dedicated section titled "Yandex Cloud: a green deploy is not a running container". The headline rules:
 - A **failed revision deploy is only a WARNING** — assert the revision exists after any serverless-container deploy with `yc serverless container revision list`.

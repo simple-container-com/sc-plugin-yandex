@@ -45,7 +45,8 @@ func (r *registrar) SetCertLookup(fn func(zone string) string) {
 }
 
 // Registrar resolves a Yandex Cloud DNS zone into something records can be written
-// to. The zone is looked up and never created — see yandex.RegistrarConfig.
+// to. The zone is looked up, and created first only when the config opts in with
+// `provision: true` — see yandex.RegistrarConfig and dns_zone.go.
 //
 // Unlike the Cloudflare registrar, this one does NOT honour
 // DnsPreference.BaseZone as a zone override. There it is a way to point a whole
@@ -82,6 +83,15 @@ func Registrar(ctx *sdk.Context, config api.RegistrarDescriptor, params pApi.Pro
 	provider, err := sdkYandex.NewProvider(ctx, providerName, providerArgs)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to init yandex provider for DNS zone %q", cfg.ZoneName)
+	}
+
+	// Runs on preview too, deliberately: the lookup below has to succeed for a
+	// preview to plan any recordset, so a zone that only appeared on `up` would make
+	// every first preview fail.
+	if cfg.Provision {
+		if err := EnsurePublicZone(ctx.Context(), cfg, params.Log); err != nil {
+			return nil, err
+		}
 	}
 
 	zone, err := lookupZone(ctx, cfg, provider)
